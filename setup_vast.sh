@@ -147,12 +147,14 @@ echo "== Torch stack (coherent pinned set; no keep-whatever-is-installed) =="
 # torchvision mismatched (operator torchvision::nms does not exist), which
 # surfaced as transformers PreTrainedModel import failure.
 # Rule: torch/torchvision/torchaudio are ONE pinned set, always.
+# NEVER --no-deps on torch: cu128 wheel needs nvidia-*-cu12 pip deps;
+# base image ships cu13 libs, so --no-deps = import/CUDA fail (Canada 65826364, CUDA13.2).
 # Primary: torch 2.8.0+cu128 / torchvision 0.23.0 / torchaudio 2.8.0
 # (matches gateway MIN_CUDA_VERSION=12.8). Fallback for old drivers:
 # torch 2.6.0+cu118 / torchvision 0.21.0 / torchaudio 2.6.0 — still
 # satisfies torch>=2.6. Never install torch<2.6.
 stack_ok() {
-  "$VPY" - <<'PYEOF' 2>/dev/null
+  "$VPY" - <<'PYEOF'
 import torch, torchvision, torchaudio, sys
 t=torch.__version__.split("+")[0]
 ok = torch.cuda.is_available() and (
@@ -164,11 +166,11 @@ PYEOF
 }
 if ! stack_ok; then
   echo "Installing pinned torch stack 2.8.0+cu128 ..."
-  "$VPY" -m pip install -q --force-reinstall --no-deps     torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0     --index-url https://download.pytorch.org/whl/cu128 || return 1
+  "$VPY" -m pip install -q --force-reinstall     torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0     --index-url https://download.pytorch.org/whl/cu128 || return 1
 fi
 if ! stack_ok; then
   echo "⚠️ cu128 stack unusable (old driver?); installing coherent fallback 2.6.0+cu118 ..."
-  "$VPY" -m pip install -q --force-reinstall --no-deps     torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0     --index-url https://download.pytorch.org/whl/cu118 || return 1
+  "$VPY" -m pip install -q --force-reinstall     torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0     --index-url https://download.pytorch.org/whl/cu118 || return 1
 fi
 if ! stack_ok; then
   echo "❌ No coherent torch stack with CUDA available on this host."
