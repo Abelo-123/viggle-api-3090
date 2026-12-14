@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Viggle Remake (swap) setup for a single RTX 3090 on Vast.ai.
+# Idempotent: safe to re-run. Downloads are skipped/resumed, the venv is reused,
+# and a previously launched engine is stopped before relaunching.
+#
+# Expected layout (upload these two files first, e.g. to /workspace/viggle/):
+#   setup_vast.sh  run_viggle_3090.py
+# Then:  bash /workspace/viggle/setup_vast.sh
+set -euo pipefail
+
+ROOT="${VR_ROOT:-/workspace/viggle}"
+MODE="${VR_MODE:-swap}"
+PORT="${VR_PORT:-10100}"
+WAN2GP_COMMIT="38758d3c73366422efcf609abb63cab8385f3552"
+VIGGLE_REVISION="7e5be143702dd53b9154482de673b8519ed2d4d6"
+H3_REVISION="fe905e15831c620e804ba9e9382e4d9b4f60b21e"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+mkdir -p "$ROOT" "$ROOT/viggle_models" "$ROOT/outputs" "$ROOT/logs"
+cd "$ROOT"
+
+echo "== Host check =="
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv || { echo "❌ nvidia-smi failed"; exit 1; }
+free -g || true
+df -h "$ROOT" | tail -1
+FREE_GB=$(df -BG --output=avail "$ROOT" | tail -1 | tr -dc '0-9')
+if [ "${FREE_GB:-0}" -lt 45 ] && [ ! -f "$ROOT/viggle_models/int8/viggle_remake_${MODE}_pruned_int8_convrot.safetensors" ]; then
+  echo "❌ Only ${FREE_GB} GB free on $ROOT; need ~45 GB for weights + venv. Allocate a bigger disk."
+  exit 1
+fi
+
+# ffmpeg / git (usually present in the Vast base image)
+for tool in git ffmpeg ffprobe curl; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Installing $tool ..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq && apt-get install -y -qq git ffmpeg curl >/dev/null
+    else
+      echo "❌ $tool missing and no apt-get available"; exit 1
+    fi
+    break
+  fi
+done
+
+echo "== Python =="
+PY=""
+for cand in python3.11 python3.12 python3.10 python3; do
+  if command -v "$cand" >/dev/null 2>&1; then PY="$cand"; break; fi
+done
+[ -n "$PY" ] || { echo "❌ No python3 found"; exit 1; }
+"$PY" --version
+if [ ! -x "$ROOT/venv/bin/python" ]; then
+  # --system-site-packages reuses the base image's CUDA torch when present.
+  "$PY" -m venv --system-site-packages "$ROOT/venv" || "$PY" -m venv "$ROOT/venv"
+fi
+VPY="$ROOT/venv/bin/python"
+"$VPY" -m pip install -q --upgrade pip
+
+echo "== Torch check =="
+if ! "$VPY" -c "import torch,sys; print(torch.__version__, torch.cuda.is_available()); sys.exit(0 if torch.cuda.is_available() else 1)"; then
+  echo "Installing torch 2.10.0 + cu130 (Wan2GP's recommended stack for RTX 20-50xx, Python 3.11) ..."
+  "$VPY" -m pip install -q torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
+    --index-url https://download.pytorch.org/whl/cu130
+fi
+"$VPY" -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available(), '|', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO GPU')"
+
+echo "== Dependencies (notebook-pinned + Wan2GP import extras) =="
+"$VPY" -m pip install -q --no-warn-conflicts --timeout 120 --retries 5 \
+  "comfy-kitchen==0.2.35" "transformers==4.54.0" "diffusers==0.36.0" "gguf==0.17.1" \
+  "optimum-quanto==0.2.7" "accelerate>=1.1.1" "gradio==5.29.0" "huggingface_hub[hf_xet]" \
+  "hf_xet>=1.5.2" "sentencepiece" "soundfile" "ffmpeg-python" "imageio" "imageio-ffmpeg" \
+  "numpy" "pillow" "psutil" "safetensors" "einops" "tqdm" "rotary-embedding-torch>=0.5.3" \
+  "opencv-python-headless" "rembg[cpu]"
+if ! "$VPY" -c "import torchaudio" 2>/dev/null; then
+  echo "torchaudio missing; installing (Wan2GP's MiniMax code imports it) ..."
+  "$VPY" -m pip install -q torchaudio --index-url https://download.pytorch.org/whl/cu130 || \
+  "$VPY" -m pip install -q torchaudio || echo "⚠️ torchaudio install failed; engine may fail at import"
+fi
+
+echo "== Wan2GP @ $WAN2GP_COMMIT =="
+if [ ! -d "$ROOT/Wan2GP/.git" ]; then
+  git init -q "$ROOT/Wan2GP"
+  git -C "$ROOT/Wan2GP" remote add origin https://github.com/DeepBeepMeep/Wan2GP.git
+fi
+git -C "$ROOT/Wan2GP" fetch -q --depth 1 origin "$WAN2GP_COMMIT"
+git -C "$ROOT/Wan2GP" reset -q --hard FETCH_HEAD
+echo "Wan2GP ready: $(git -C "$ROOT/Wan2GP" log -1 --oneline)"
+
+echo "== Weights (~39 GB, resumable) =="
+VR_MODE="$MODE" VIGGLE_REVISION="$VIGGLE_REVISION" H3_REVISION="$H3_REVISION" \
+MODELS_DIR="$ROOT/viggle_models" "$VPY" - <<'PYEOF'
+import os, threading, time
+from concurrent.futures import ThreadPoolExecutor
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+os.environ.setdefault("HF_XET_CHUNK_CACHE_SIZE_BYTES", "0")
+from huggingface_hub import hf_hub_download
+
+MODE = os.environ.get("VR_MODE", "swap")
+MODELS_DIR = os.environ["MODELS_DIR"]
+H3, VIGGLE, TE = "DeepBeepMeep/MiniMax-H3", "Viggle/Viggle-Remake", "Qwen3-VL-32B-Instruct"
+VR, HR = os.environ["VIGGLE_REVISION"], os.environ["H3_REVISION"]
+BIG = [
+    (VIGGLE, f"int8/viggle_remake_{MODE}_pruned_int8_convrot.safetensors", 20.97, VR),
+    (H3, f"{TE}/qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf", 14.58, HR),
+    (H3, "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors", 2.81, HR),
+    (H3, "MiniMax-H3-audio_vae_fp32.safetensors", 0.61, HR),
+]
+EXAMPLE = {"swap": "swap-pineapple-mascot", "edit": "edit-remove-turbines"}[MODE]
+SMALL = [(H3, f"{TE}/{n}", 0.0, HR) for n in
+         ("config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json",
+          "preprocessor_config.json", "chat_template.json")]
+SMALL += [(VIGGLE, f"examples/inputs/{EXAMPLE}/{n}", 0.0, VR) for n in ("source.mp4", "ref1.png", "ref2.png")]
+SMALL += [(VIGGLE, f"examples/prompts/{EXAMPLE}.txt", 0.0, VR)]
+
+def folder_bytes(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try: total += os.path.getsize(os.path.join(root, f))
+            except OSError: pass
+    return total
+
+def fetch(item):
+    repo, filename, size_gb, revision = item
+    dest = os.path.join(MODELS_DIR, filename)
+    if os.path.exists(dest) and (size_gb == 0 or os.path.getsize(dest) > size_gb * 1e9 * 0.98):
+        return f"✓ {filename} (already present)"
+    for attempt in range(1, 4):
+        try:
+            hf_hub_download(repo_id=repo, filename=filename, revision=revision, local_dir=MODELS_DIR)
+            return f"✅ {filename}" + (f" ({size_gb:.1f} GB)" if size_gb else "")
+        except Exception as e:
+            if attempt == 3: raise
+            print(f"⚠️ {filename}: {e} - retrying ({attempt}/3)", flush=True)
+            time.sleep(5 * attempt)
+
+need = sum(i[2] for i in BIG if not os.path.exists(os.path.join(MODELS_DIR, i[1])))
+done = threading.Event()
+def monitor():
+    base, t0 = folder_bytes(MODELS_DIR), time.time()
+    while not done.wait(10):
+        got = folder_bytes(MODELS_DIR) - base
+        el = max(time.time() - t0, 1)
+        print(f"⬇️ {got/1e9:.1f} / {need:.1f} GB | avg {got/el/1e6:.0f} MB/s | {el/60:.1f} min elapsed", flush=True)
+threading.Thread(target=monitor, daemon=True).start()
+try:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for job in [pool.submit(fetch, i) for i in BIG + SMALL]:
+            print(job.result(), flush=True)
+finally:
+    done.set()
+print("✅ All weights ready")
+PYEOF
+
+echo "== Engine =="
+if [ -f "$SCRIPT_DIR/run_viggle_3090.py" ] && [ "$SCRIPT_DIR" != "$ROOT" ]; then
+  cp -f "$SCRIPT_DIR/run_viggle_3090.py" "$ROOT/run_viggle_3090.py"
+fi
+[ -f "$ROOT/run_viggle_3090.py" ] || { echo "❌ run_viggle_3090.py not found next to setup script or in $ROOT"; exit 1; }
+"$VPY" -m py_compile "$ROOT/run_viggle_3090.py" && echo "engine syntax OK"
+
+# Stop a previously launched engine (idempotent re-runs)
+if pgrep -f "run_viggle_3090.py" >/dev/null 2>&1; then
+  echo "Stopping previous engine ..."
+  pkill -f "run_viggle_3090.py" || true
+  sleep 5
+fi
+
+LOG="$ROOT/logs/viggle_$(date +%Y%m%d_%H%M%S).log"
+echo "Launching engine -> $LOG"
+cd "$ROOT"
+VR_MODE="$MODE" \
+VR_MODELS_DIR="$ROOT/viggle_models" \
+VR_DIT_FILE="int8/viggle_remake_${MODE}_pruned_int8_convrot.safetensors" \
+VR_EXAMPLES_DIR="$ROOT/viggle_models/examples" \
+VR_WAN2GP_DIR="$ROOT/Wan2GP" \
+VR_PORT="$PORT" VR_BIND="0.0.0.0" VR_SHARE="1" VR_CLOUDFLARED="1" \
+PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" \
+TOKENIZERS_PARALLELISM="false" \
+nohup "$VPY" -u "$ROOT/run_viggle_3090.py" > "$LOG" 2>&1 &
+echo $! > "$ROOT/engine.pid"
+echo "engine PID $(cat "$ROOT/engine.pid")"
+
+echo "Waiting for Gradio / Cloudflare links (model load takes a few minutes) ..."
+WAIT_MIN="${VR_WAIT_MIN:-20}"
+for i in $(seq 1 $((WAIT_MIN * 6))); do
+  if grep -q "✅ Ready" "$LOG" 2>/dev/null; then break; fi
+  if ! kill -0 "$(cat "$ROOT/engine.pid")" 2>/dev/null; then
+    echo "❌ Engine exited early. Last log lines:"; tail -n 60 "$LOG"; exit 1
+  fi
+  sleep 10
+done
+echo "----- engine log (tail) -----"
+tail -n 40 "$LOG" || true
+echo "----- links -----"
+grep -E "🌐 Cloudflare:|🔗 Gradio:|✅ Ready|DiT resident" "$LOG" || echo "(links not up yet; watch: tail -f $LOG)"
+echo "Local/direct port: $PORT (Vast maps it to a public IP:port; see instance IP/port info)"
