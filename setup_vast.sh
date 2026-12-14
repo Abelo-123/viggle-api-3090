@@ -64,7 +64,7 @@ VPY="$ROOT/venv/bin/python"
 # wait for BOTH and fail if either failed. Idempotent/resume-safe:
 # present weight files are skipped, partial downloads resume.
 echo "== Weights (~39 GB, background) + dependencies (foreground) =="
-"$VPY" -m pip install -q "huggingface_hub[hf_xet]" "hf_xet>=1.5.2"
+"$VPY" -m pip install -q "huggingface_hub[hf_xet]>=0.34,<1.0" "hf_xet>=1.5.2"
 WEIGHTS_LOG="$ROOT/logs/weights_$(date +%Y%m%d_%H%M%S).log"
 download_weights() {
 VR_MODE="$MODE" VIGGLE_REVISION="$VIGGLE_REVISION" H3_REVISION="$H3_REVISION" \
@@ -140,45 +140,82 @@ TAIL_PID=$!
 
 install_deps() {
 
-echo "== Torch check =="
-# Live failure 2026-12-14: host driver 535.309 (CUDA 12.2) + venv torch
-# 2.10+cu130 -> torch.cuda.is_available()=False, engine "No CUDA GPU found"
-# after 39 GB weights. France (newer driver) worked with cu130. So: keep a
-# working torch as-is; if CUDA is unavailable (old driver / no torch),
-# install the pinned cu121 stack that old drivers support, then recheck
-# and fail LOUD before launching the engine. Idempotent: a working cu121
-# install passes the first check on re-runs and is left alone.
-cuda_ok() {
-  "$VPY" -c "import torch,sys; print('torch', torch.__version__, '| cuda build', torch.version.cuda, '| available', torch.cuda.is_available()); sys.exit(0 if torch.cuda.is_available() else 1)" 2>/dev/null
+echo "== Torch stack (coherent pinned set; no keep-whatever-is-installed) =="
+# Live failures 2026-12-14: (1) cu130 torch on old driver -> CUDA False;
+# (2) cu121 fallback torch==2.5.1 violated optimum-quanto/accelerate
+# torch>=2.6; (3) unpinned torchaudio upgraded torch to 2.15+cu132 leaving
+# torchvision mismatched (operator torchvision::nms does not exist), which
+# surfaced as transformers PreTrainedModel import failure.
+# Rule: torch/torchvision/torchaudio are ONE pinned set, always.
+# Primary: torch 2.8.0+cu128 / torchvision 0.23.0 / torchaudio 2.8.0
+# (matches gateway MIN_CUDA_VERSION=12.8). Fallback for old drivers:
+# torch 2.6.0+cu118 / torchvision 0.21.0 / torchaudio 2.6.0 — still
+# satisfies torch>=2.6. Never install torch<2.6.
+stack_ok() {
+  "$VPY" - <<'PYEOF' 2>/dev/null
+import torch, torchvision, torchaudio, sys
+t=torch.__version__.split("+")[0]
+ok = torch.cuda.is_available() and (
+  (t=="2.8.0" and torchvision.__version__.split("+")[0]=="0.23.0" and torchaudio.__version__.split("+")[0]=="2.8.0") or
+  (t=="2.6.0" and torchvision.__version__.split("+")[0]=="0.21.0" and torchaudio.__version__.split("+")[0]=="2.6.0"))
+print(f"torch {torch.__version__} | torchvision {torchvision.__version__} | torchaudio {torchaudio.__version__} | cuda {torch.cuda.is_available()}")
+sys.exit(0 if ok else 1)
+PYEOF
 }
-if ! cuda_ok; then
-  echo "⚠️ torch CUDA unavailable (old host driver?); installing pinned cu121 stack torch==2.5.1 ..."
-  "$VPY" -m pip install -q --force-reinstall \
-    torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
-    --index-url https://download.pytorch.org/whl/cu121 || return 1
+if ! stack_ok; then
+  echo "Installing pinned torch stack 2.8.0+cu128 ..."
+  "$VPY" -m pip install -q --force-reinstall --no-deps     torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0     --index-url https://download.pytorch.org/whl/cu128 || return 1
 fi
-if ! cuda_ok; then
-  echo "❌ torch.cuda.is_available() is still False after cu121 fallback."
+if ! stack_ok; then
+  echo "⚠️ cu128 stack unusable (old driver?); installing coherent fallback 2.6.0+cu118 ..."
+  "$VPY" -m pip install -q --force-reinstall --no-deps     torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0     --index-url https://download.pytorch.org/whl/cu118 || return 1
+fi
+if ! stack_ok; then
+  echo "❌ No coherent torch stack with CUDA available on this host."
   nvidia-smi || true
-  "$VPY" -c "import torch; print('torch', torch.__version__, '| cuda build', torch.version.cuda)" || true
-  echo "❌ Host driver/GPU unusable for this engine; destroy and rent a host with CUDA >= 12.8 (gateway MIN_CUDA_VERSION)."
+  echo "❌ Destroy and rent a host with CUDA >= 12.8 (gateway MIN_CUDA_VERSION)."
   return 1
 fi
-"$VPY" -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available(), '|', torch.cuda.get_device_name(0))" || return 1
 
 echo "== Dependencies (notebook-pinned + Wan2GP import extras) =="
 "$VPY" -m pip install -q --no-warn-conflicts --timeout 120 --retries 5 \
   "comfy-kitchen==0.2.35" "transformers==4.54.0" "diffusers==0.36.0" "gguf==0.17.1" \
-  "optimum-quanto==0.2.7" "accelerate>=1.1.1" "gradio==5.29.0" "huggingface_hub[hf_xet]" \
+  "optimum-quanto==0.2.7" "accelerate==1.16.0" "gradio==5.29.0" "huggingface_hub[hf_xet]>=0.34,<1.0" \
   "hf_xet>=1.5.2" "sentencepiece" "soundfile" "ffmpeg-python" "imageio" "imageio-ffmpeg" \
   "numpy" "pillow" "psutil" "safetensors" "einops" "tqdm" "rotary-embedding-torch>=0.5.3" \
   "opencv-python-headless" "rembg[cpu]" || return 1
-if ! "$VPY" -c "import torchaudio" 2>/dev/null; then
-  echo "torchaudio missing; installing (Wan2GP's MiniMax code imports it) ..."
-  TORCH_CUDA="$("$VPY" -c "import torch; print((torch.version.cuda or '12.1').replace('.',''))" 2>/dev/null || echo 121)"
-  "$VPY" -m pip install -q torchaudio --index-url "https://download.pytorch.org/whl/cu${TORCH_CUDA}" || \
-  "$VPY" -m pip install -q torchaudio || echo "⚠️ torchaudio install failed; engine may fail at import"
+echo "== Pin enforcement (final install; nothing pip-installs after this) =="
+# Live failure 2026-12-14 (Hungary 65816988): deps above pin
+# transformers==4.54.0, but unpinned installs around them (huggingface_hub,
+# torchaudio, rembg/accelerate dependency trees) upgraded transformers past
+# 4.54, and optimum-quanto then died at engine import:
+#   ImportError: cannot import name 'PreTrainedModel' from 'transformers'
+# A manual transformers==4.54.0 pin was undone by re-running setup.
+# Fix: force-reinstall the pinned set LAST. --no-deps is essential: without
+# it, --force-reinstall also reinstalls dependencies (incl. torch, newest
+# cu130 build) and the resolver can pull upgrades again. hub/tokenizers are
+# pinned to the ranges transformers 4.54/diffusers 0.36 require.
+"$VPY" -m pip install -q --force-reinstall --no-deps --timeout 120 --retries 5 \
+  "transformers==4.54.0" "diffusers==0.36.0" "optimum-quanto==0.2.7" \
+  "gguf==0.17.1" "comfy-kitchen==0.2.35" \
+  "accelerate==1.16.0" "huggingface_hub[hf_xet]>=0.34,<1.0" "tokenizers>=0.21,<0.22" || return 1
+if ! stack_ok; then
+  echo "⚠️ Dependency install disturbed torch stack; reinstalling pinned 2.8.0+cu128 ..."
+  "$VPY" -m pip install -q --force-reinstall torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128 || return 1
 fi
+echo "== Import smoke test (fail loud before engine launch) =="
+"$VPY" - <<'PYEOF' || { echo "❌ Import smoke test FAILED — not launching engine. Fix deps above; do not bypass."; return 1; }
+import torch, torchvision, torchaudio
+assert torch.cuda.is_available(), "torch.cuda.is_available() is False"
+import transformers, diffusers, accelerate, optimum.quanto
+from transformers import PreTrainedModel
+assert transformers.__version__=="4.54.0", transformers.__version__
+assert diffusers.__version__=="0.36.0", diffusers.__version__
+print(f"✅ smoke OK: torch {torch.__version__} cuda={torch.cuda.get_device_name(0)} | "
+      f"torchvision {torchvision.__version__} | torchaudio {torchaudio.__version__} | "
+      f"transformers {transformers.__version__} | diffusers {diffusers.__version__} | "
+      f"accelerate {accelerate.__version__} | optimum-quanto OK")
+PYEOF
 
 echo "== Wan2GP @ $WAN2GP_COMMIT =="
 if [ ! -d "$ROOT/Wan2GP/.git" ]; then
