@@ -56,37 +56,17 @@ fi
 VPY="$ROOT/venv/bin/python"
 "$VPY" -m pip install -q --upgrade pip
 
-echo "== Torch check =="
-if ! "$VPY" -c "import torch,sys; print(torch.__version__, torch.cuda.is_available()); sys.exit(0 if torch.cuda.is_available() else 1)"; then
-  echo "Installing torch 2.10.0 + cu130 (Wan2GP's recommended stack for RTX 20-50xx, Python 3.11) ..."
-  "$VPY" -m pip install -q torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
-    --index-url https://download.pytorch.org/whl/cu130
-fi
-"$VPY" -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available(), '|', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO GPU')"
-
-echo "== Dependencies (notebook-pinned + Wan2GP import extras) =="
-"$VPY" -m pip install -q --no-warn-conflicts --timeout 120 --retries 5 \
-  "comfy-kitchen==0.2.35" "transformers==4.54.0" "diffusers==0.36.0" "gguf==0.17.1" \
-  "optimum-quanto==0.2.7" "accelerate>=1.1.1" "gradio==5.29.0" "huggingface_hub[hf_xet]" \
-  "hf_xet>=1.5.2" "sentencepiece" "soundfile" "ffmpeg-python" "imageio" "imageio-ffmpeg" \
-  "numpy" "pillow" "psutil" "safetensors" "einops" "tqdm" "rotary-embedding-torch>=0.5.3" \
-  "opencv-python-headless" "rembg[cpu]"
-if ! "$VPY" -c "import torchaudio" 2>/dev/null; then
-  echo "torchaudio missing; installing (Wan2GP's MiniMax code imports it) ..."
-  "$VPY" -m pip install -q torchaudio --index-url https://download.pytorch.org/whl/cu130 || \
-  "$VPY" -m pip install -q torchaudio || echo "⚠️ torchaudio install failed; engine may fail at import"
-fi
-
-echo "== Wan2GP @ $WAN2GP_COMMIT =="
-if [ ! -d "$ROOT/Wan2GP/.git" ]; then
-  git init -q "$ROOT/Wan2GP"
-  git -C "$ROOT/Wan2GP" remote add origin https://github.com/DeepBeepMeep/Wan2GP.git
-fi
-git -C "$ROOT/Wan2GP" fetch -q --depth 1 origin "$WAN2GP_COMMIT"
-git -C "$ROOT/Wan2GP" reset -q --hard FETCH_HEAD
-echo "Wan2GP ready: $(git -C "$ROOT/Wan2GP" log -1 --oneline)"
-
-echo "== Weights (~39 GB, resumable) =="
+# Snappy cold start: the ~39 GB weights download runs in PARALLEL with the
+# pip dependency install below instead of after it (deps-first was leaving
+# the disk flat at ~8 GB for minutes while users waited). The weights
+# script only needs huggingface_hub, so install just that first, launch
+# the download in the background, install deps in the foreground, then
+# wait for BOTH and fail if either failed. Idempotent/resume-safe:
+# present weight files are skipped, partial downloads resume.
+echo "== Weights (~39 GB, background) + dependencies (foreground) =="
+"$VPY" -m pip install -q "huggingface_hub[hf_xet]" "hf_xet>=1.5.2"
+WEIGHTS_LOG="$ROOT/logs/weights_$(date +%Y%m%d_%H%M%S).log"
+download_weights() {
 VR_MODE="$MODE" VIGGLE_REVISION="$VIGGLE_REVISION" H3_REVISION="$H3_REVISION" \
 MODELS_DIR="$ROOT/viggle_models" "$VPY" - <<'PYEOF'
 import os, threading, time
@@ -151,6 +131,82 @@ finally:
     done.set()
 print("✅ All weights ready")
 PYEOF
+}
+download_weights > "$WEIGHTS_LOG" 2>&1 &
+WEIGHTS_PID=$!
+echo "weights downloading in background (PID $WEIGHTS_PID, log $WEIGHTS_LOG)"
+tail -n +1 -f "$WEIGHTS_LOG" &
+TAIL_PID=$!
+
+install_deps() {
+
+echo "== Torch check =="
+# Live failure 2026-12-14: host driver 535.309 (CUDA 12.2) + venv torch
+# 2.10+cu130 -> torch.cuda.is_available()=False, engine "No CUDA GPU found"
+# after 39 GB weights. France (newer driver) worked with cu130. So: keep a
+# working torch as-is; if CUDA is unavailable (old driver / no torch),
+# install the pinned cu121 stack that old drivers support, then recheck
+# and fail LOUD before launching the engine. Idempotent: a working cu121
+# install passes the first check on re-runs and is left alone.
+cuda_ok() {
+  "$VPY" -c "import torch,sys; print('torch', torch.__version__, '| cuda build', torch.version.cuda, '| available', torch.cuda.is_available()); sys.exit(0 if torch.cuda.is_available() else 1)" 2>/dev/null
+}
+if ! cuda_ok; then
+  echo "⚠️ torch CUDA unavailable (old host driver?); installing pinned cu121 stack torch==2.5.1 ..."
+  "$VPY" -m pip install -q --force-reinstall \
+    torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
+    --index-url https://download.pytorch.org/whl/cu121 || return 1
+fi
+if ! cuda_ok; then
+  echo "❌ torch.cuda.is_available() is still False after cu121 fallback."
+  nvidia-smi || true
+  "$VPY" -c "import torch; print('torch', torch.__version__, '| cuda build', torch.version.cuda)" || true
+  echo "❌ Host driver/GPU unusable for this engine; destroy and rent a host with CUDA >= 12.8 (gateway MIN_CUDA_VERSION)."
+  return 1
+fi
+"$VPY" -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available(), '|', torch.cuda.get_device_name(0))" || return 1
+
+echo "== Dependencies (notebook-pinned + Wan2GP import extras) =="
+"$VPY" -m pip install -q --no-warn-conflicts --timeout 120 --retries 5 \
+  "comfy-kitchen==0.2.35" "transformers==4.54.0" "diffusers==0.36.0" "gguf==0.17.1" \
+  "optimum-quanto==0.2.7" "accelerate>=1.1.1" "gradio==5.29.0" "huggingface_hub[hf_xet]" \
+  "hf_xet>=1.5.2" "sentencepiece" "soundfile" "ffmpeg-python" "imageio" "imageio-ffmpeg" \
+  "numpy" "pillow" "psutil" "safetensors" "einops" "tqdm" "rotary-embedding-torch>=0.5.3" \
+  "opencv-python-headless" "rembg[cpu]" || return 1
+if ! "$VPY" -c "import torchaudio" 2>/dev/null; then
+  echo "torchaudio missing; installing (Wan2GP's MiniMax code imports it) ..."
+  TORCH_CUDA="$("$VPY" -c "import torch; print((torch.version.cuda or '12.1').replace('.',''))" 2>/dev/null || echo 121)"
+  "$VPY" -m pip install -q torchaudio --index-url "https://download.pytorch.org/whl/cu${TORCH_CUDA}" || \
+  "$VPY" -m pip install -q torchaudio || echo "⚠️ torchaudio install failed; engine may fail at import"
+fi
+
+echo "== Wan2GP @ $WAN2GP_COMMIT =="
+if [ ! -d "$ROOT/Wan2GP/.git" ]; then
+  git init -q "$ROOT/Wan2GP" || return 1
+  git -C "$ROOT/Wan2GP" remote add origin https://github.com/DeepBeepMeep/Wan2GP.git || return 1
+fi
+git -C "$ROOT/Wan2GP" fetch -q --depth 1 origin "$WAN2GP_COMMIT" || return 1
+git -C "$ROOT/Wan2GP" reset -q --hard FETCH_HEAD || return 1
+echo "Wan2GP ready: $(git -C "$ROOT/Wan2GP" log -1 --oneline)"
+
+}
+DEPS_STATUS=0
+install_deps || DEPS_STATUS=$?
+
+WEIGHTS_STATUS=0
+wait "$WEIGHTS_PID" || WEIGHTS_STATUS=$?
+kill "$TAIL_PID" 2>/dev/null || true
+wait "$TAIL_PID" 2>/dev/null || true
+if [ "$DEPS_STATUS" -ne 0 ]; then
+  echo "❌ Dependency install failed (exit $DEPS_STATUS)"
+  exit 1
+fi
+if [ "$WEIGHTS_STATUS" -ne 0 ]; then
+  echo "❌ Weights download failed (exit $WEIGHTS_STATUS). Last log lines:"
+  tail -n 40 "$WEIGHTS_LOG" || true
+  exit 1
+fi
+echo "✅ Dependencies + weights ready (parallel)"
 
 echo "== Engine =="
 if [ -f "$SCRIPT_DIR/run_viggle_3090.py" ] && [ "$SCRIPT_DIR" != "$ROOT" ]; then
